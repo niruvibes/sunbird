@@ -1986,19 +1986,76 @@ fn string_leas(image: &Image<'_>, needles: &[&[u8]]) -> HashMap<usize, Vec<usize
    lea_refs_many(image, &targets)
 }
 
+pub struct VoiceStatus {
+   pub label:                    usize,
+   pub prologue:                 Prologue,
+   pub window_validation_offset: usize,
+}
+
+/// Both RTC status paths pass their title as an owned AnyElement to the same
+/// wrapper. The animated path uses the `rtc-status-roll` anchor.
+pub fn voice_status(image: &Image<'_>) -> Found<VoiceStatus> {
+   const ROLL: &[u8] = b"rtc-status-roll";
+   const PROLOGUE: Prologue = Prologue {
+      pattern: Pattern::new("55 56 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ??"),
+      len:     17,
+   };
+   // A pointer saved in the prologue is loaded and moved as two SIMD words
+   // into the parent's child slot. The original takes ownership of the title.
+   const SAVE_ARG: Pattern = Pattern::new("48 89 95 ?? ?? ?? ?? 48 89 CE");
+   const MOVE_CHILD: Pattern = Pattern::new(
+      "48 8B 85 ?? ?? ?? ?? 0F 10 00 0F 10 48 10 4C 8D 45 ?? 41 0F 29 48 10 41 0F 29 00",
+   );
+
+   if Abi::of(image) != Abi::Win64 {
+      return Err("RTC title wrapper ABI has only been verified on Windows".to_owned());
+   }
+   let mut loads: Vec<_> = string_leas(image, &[ROLL])
+      .into_values()
+      .flatten()
+      .collect();
+   loads.sort_unstable();
+   loads.dedup();
+   let load = one("RTC animated status anchor", &loads)?;
+   let (_, end) = image
+      .function_bounds(load)
+      .ok_or("RTC status renderer has no unwind entry")?;
+   let index = call_index(image);
+   let mut labels: Vec<_> = calls_in(image, load, end - load)
+      .into_iter()
+      .map(|(_, target)| target)
+      .filter(|&target| {
+         PROLOGUE.at(image, target)
+            && image.function_bounds(target).is_some_and(|(entry, end)| {
+               entry == target
+                  && image.read(entry, end - entry).is_some_and(|code| {
+                     let saved = SAVE_ARG.find_in(code);
+                     let moved = MOVE_CHILD.find_in(code);
+                     matches!((&saved[..], &moved[..]), ([save], [load]) if
+                        save < load && code[save + 3..save + 7] == code[load + 3..load + 7])
+                  })
+            })
+            && matches!(
+               index.sites(target).take(3).collect::<Vec<_>>().as_slice(),
+               [animated, plain] if (load..end).contains(animated) && (load..end).contains(plain)
+            )
+      })
+      .collect();
+   labels.sort_unstable();
+   labels.dedup();
+   Ok(VoiceStatus {
+      label:                    one("RTC status title wrapper", &labels)?,
+      prologue:                 PROLOGUE,
+      window_validation_offset: window_validation(image)?,
+   })
+}
+
 /// Workspace's native overlay vector and the GPUI window redraw token.
 pub struct WorkspaceOverlay {
    pub render:                   usize,
    pub vec_push_any:             usize,
    pub window_validation_offset: usize,
-   end:                          usize,
-   modal_new:                    usize,
-   modal_into_any:               usize,
-   modal_child_div:              usize,
-   modal_footer_button:          usize,
-   modal_size:                   usize,
-   children:                     usize,
-   footer:                       usize,
+   pub modal:                    Found<Modal>,
 }
 
 /// The builders and layout for the native Mana modal.
@@ -2050,9 +2107,9 @@ pub struct Dismiss {
 /// `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) validation offset.
 #[expect(
    clippy::too_many_lines,
-   reason = "cross-checks the overlay's element vector ABI"
+   reason = "one locator per modal builder, cross-checked"
 )]
-pub fn workspace_overlay(image: &Image<'_>, div_into_any: usize) -> Found<WorkspaceOverlay> {
+pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<WorkspaceOverlay> {
    // `Modal::child::<Div>` and `Modal::footer_button` push an `AnyElement`
    // into one of the `Modal`'s `Vec`s (`lea arg0, [modal + vec]; lea arg1,
    // [element]; call push`) and return it by copy (`mov ecx, size`), Win64
@@ -2065,6 +2122,7 @@ pub fn workspace_overlay(image: &Image<'_>, div_into_any: usize) -> Found<Worksp
       b"mana-modal",
       MODAL_TYPE,
       BUTTON_TYPE,
+      b"game-server-shop-carousel",
    ]);
    let leas_of = |addr: usize| leas.get(&addr).cloned().unwrap_or_default();
 
@@ -2172,24 +2230,33 @@ pub fn workspace_overlay(image: &Image<'_>, div_into_any: usize) -> Found<Worksp
       Abi::Win64 => window_validation(image)?,
       Abi::SysV => 0,
    };
+   let modal = modal_div_id(image, &leas).and_then(|div_id| {
+      Ok(Modal {
+         modal_new,
+         modal_into_any,
+         modal_child_div,
+         modal_footer_button,
+         div_id,
+         dismiss: backdrop_dismiss(image, overlay_render, overlay_end, div)?,
+         layout: ModalLayout {
+            size: modal_size,
+            children,
+            footer,
+            subtitle: modal_subtitle(image, modal_size)?,
+            on_close: modal_on_close(image, modal_size)?,
+            scale: modal_scale(image, modal_new, modal_size)?,
+         },
+      })
+   });
    Ok(WorkspaceOverlay {
       render: overlay_render,
       vec_push_any,
       window_validation_offset,
-      end: overlay_end,
-      modal_new,
-      modal_into_any,
-      modal_child_div,
-      modal_footer_button,
-      modal_size,
-      children,
-      footer,
+      modal,
    })
 }
 
-/// Locates the remaining Mana modal controls and validates their layouts.
-pub fn modal(image: &Image<'_>, overlay: &WorkspaceOverlay, div: &DivLayout) -> Found<Modal> {
-   let leas = string_leas(image, &[b"game-server-shop-carousel"]);
+fn modal_div_id(image: &Image<'_>, leas: &HashMap<usize, Vec<usize>>) -> Found<usize> {
    // `Div::id` is the first call after `lea` of `"game-server-shop-carousel"`,
    // checking `ElementId::None` in `Interactivity` (`cmp byte ptr [rcx +
    // disp32], 0xff`).
@@ -2220,22 +2287,7 @@ pub fn modal(image: &Image<'_>, overlay: &WorkspaceOverlay, div: &DivLayout) -> 
       return Err("Div::id element_id offset check failed".to_owned());
    }
 
-   Ok(Modal {
-      modal_new: overlay.modal_new,
-      modal_into_any: overlay.modal_into_any,
-      modal_child_div: overlay.modal_child_div,
-      modal_footer_button: overlay.modal_footer_button,
-      div_id,
-      dismiss: backdrop_dismiss(image, overlay.render, overlay.end, div)?,
-      layout: ModalLayout {
-         size:     overlay.modal_size,
-         children: overlay.children,
-         footer:   overlay.footer,
-         subtitle: modal_subtitle(image, overlay.modal_size)?,
-         on_close: modal_on_close(image, overlay.modal_size)?,
-         scale:    modal_scale(image, overlay.modal_new, overlay.modal_size)?,
-      },
-   })
+   Ok(div_id)
 }
 
 /// GPUI's Wayland frame scheduling, which [`wayland_frame`] locates.

@@ -1,12 +1,16 @@
-//! A non-interactive timer in Desktop Phoenix's native workspace overlay.
+//! A non-interactive timer beside Desktop Phoenix's voice status title.
 
 use std::{
+   ffi::c_void,
+   mem::MaybeUninit,
+   ptr,
    sync::{
       Condvar,
       LazyLock,
       Mutex,
       MutexGuard,
       Once,
+      OnceLock,
       PoisonError,
    },
    time::{
@@ -15,6 +19,7 @@ use std::{
    },
 };
 
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    call_timer::{
       Accounts,
@@ -25,6 +30,7 @@ use phoenix_runtime::{
    gateway,
    store,
 };
+use phoenix_sigs::desktop;
 use rquickjs::{
    Ctx,
    Exception,
@@ -36,13 +42,16 @@ use serde::Deserialize;
 use crate::{
    gpui::{
       self,
+      RawAnyElement,
       RawDiv,
       SharedString,
-      W_FULL,
       argb_to_hsla,
       gpui_px,
    },
-   modal,
+   os::{
+      DesktopOs,
+      Os,
+   },
 };
 
 static TIMER: LazyLock<Mutex<DesktopTimer>> = LazyLock::new(|| {
@@ -54,9 +63,47 @@ static TIMER: LazyLock<Mutex<DesktopTimer>> = LazyLock::new(|| {
 static CHANGED: Condvar = Condvar::new();
 static WORKER: Once = Once::new();
 
+type StatusLabelFn = unsafe extern "C" fn(*mut c_void, *mut RawAnyElement) -> *mut c_void;
+static STATUS_LABEL: OnceLock<(StatusLabelFn, usize)> = OnceLock::new();
+
+pub fn install(image: &Image<'static>) {
+   if !cfg!(windows) || !gpui::supports_accessories() {
+      return;
+   }
+   let status = match desktop::voice_status(image) {
+      Ok(status) => status,
+      Err(err) => {
+         log::warn!("desktop call timer: {err}");
+         return;
+      },
+   };
+   // SAFETY: before Discord's UI threads run, with the checked RTC title ABI.
+   let trampoline = match unsafe {
+      image.hook_entry(
+         status.label,
+         status.prologue.pattern,
+         status.prologue.len,
+         status_label_detour as *const () as usize,
+      )
+   } {
+      Ok(trampoline) => trampoline,
+      Err(err) => {
+         log::warn!("desktop call timer: hook failed: {err}");
+         return;
+      },
+   };
+   // SAFETY: the trampoline preserves the original ABI and prologue.
+   let original = unsafe { std::mem::transmute::<usize, StatusLabelFn>(trampoline) };
+   let _ = STATUS_LABEL.set((original, status.window_validation_offset));
+   log::info!("desktop call timer: hooked RTC status title");
+}
+
 pub fn supported() -> bool {
-   modal::workspace_overlay_ready()
-      && gpui::supports_accessories()
+   #[cfg(windows)]
+   let render_ready = STATUS_LABEL.get().is_some();
+   #[cfg(target_os = "linux")]
+   let render_ready = crate::modal::workspace_overlay_ready() && gpui::supports_accessories();
+   render_ready
       && (gateway::event("VOICE_STATE_UPDATE").is_some()
          || gateway::event("VOICE_STATE_UPDATE_BATCH").is_some())
 }
@@ -236,7 +283,15 @@ pub fn clear_format(plugin: &str) {
 
 fn refresh() {
    CHANGED.notify_one();
-   modal::force_redraw();
+   redraw();
+}
+
+fn redraw() {
+   #[cfg(target_os = "linux")]
+   crate::modal::force_redraw();
+   if let Some(&(_, window_validation_offset)) = STATUS_LABEL.get() {
+      Os::force_redraw(window_validation_offset);
+   }
 }
 
 #[expect(
@@ -253,7 +308,7 @@ fn tick() {
             .unwrap_or_else(PoisonError::into_inner);
          drop(state);
          if wake.timed_out() {
-            modal::force_redraw();
+            redraw();
          }
       } else {
          drop(CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner));
@@ -261,32 +316,65 @@ fn tick() {
    }
 }
 
-pub fn render() -> Option<RawDiv> {
+unsafe extern "C" fn status_label_detour(
+   sret: *mut c_void,
+   label: *mut RawAnyElement,
+) -> *mut c_void {
+   let Some(&(original, _)) = STATUS_LABEL.get() else {
+      return sret;
+   };
+   let text = timer().clock.text(Instant::now());
+   if let Some((mut row, clock)) = text.as_deref().and_then(status_row) {
+      // SAFETY: the caller passes an initialized AnyElement by move. The
+      // wrapper takes it in the row, or restores it if the push failed.
+      let mut native_label = unsafe { ptr::read(label) };
+      if gpui::push_any(&mut row, &mut native_label) {
+         let mut replacement = MaybeUninit::uninit();
+         gpui::write_any(gpui::push_div(row, clock), replacement.as_mut_ptr());
+         // SAFETY: the original consumes the initialized replacement.
+         return unsafe { original(sret, replacement.as_mut_ptr()) };
+      }
+      // SAFETY: ownership was not transferred.
+      unsafe { ptr::write(label, native_label) };
+   }
+   // SAFETY: forwards the native caller's return slot and original title.
+   unsafe { original(sret, label) }
+}
+
+fn status_row(text: &str) -> Option<(RawDiv, RawDiv)> {
+   Some((gpui::h_row(6.0, false)?, timer_label(text)?))
+}
+
+fn timer_label(text: &str) -> Option<RawDiv> {
+   let mut clock = gpui::raw_div()?;
+   gpui::style_div(&mut clock, |style| {
+      style.length(style.at.font_size, gpui_px(11.0));
+      style.length(style.at.line_height, gpui_px(14.0));
+      style.shared_string(style.at.font_family, SharedString::from_str("gg sans mono"));
+      style.hsla(style.at.text_color, argb_to_hsla(0xFFB5_BAC1));
+   });
+   let mut text = gpui::str_to_any(text)?;
+   gpui::push_any(&mut clock, &mut text).then_some(clock)
+}
+
+#[cfg(target_os = "linux")]
+pub fn render_overlay() -> Option<RawDiv> {
    let text = timer().clock.text(Instant::now())?;
-   let mut clock = gpui::str_to_any(&text)?;
+   let clock = timer_label(&text)?;
    let mut overlay = gpui::raw_div()?;
-   let mut pill = gpui::raw_div()?;
    gpui::style_div(&mut overlay, |style| {
       const POSITION_ABSOLUTE: u8 = 1;
       const DISPLAY_FLEX: u8 = 1;
       const ALIGN_FLEX_END: u8 = 3;
       style.set(style.at.position, POSITION_ABSOLUTE);
       style.lengths(&style.at.inset, gpui_px(0.0));
-      style.lengths(&style.at.size, W_FULL);
+      style.lengths(&style.at.size, gpui::W_FULL);
       style.set(style.at.display, DISPLAY_FLEX);
       style.set(style.at.align_items, ALIGN_FLEX_END);
-      // Align with the text column after the voice status icon, under the
-      // channel subtitle on the desktop sidebar.
       style.length(style.at.padding[2], gpui_px(145.0));
       style.length(style.at.padding[3], gpui_px(62.0));
    });
-   gpui::style_div(&mut pill, |style| {
-      style.length(style.at.font_size, gpui_px(11.0));
-      style.length(style.at.line_height, gpui_px(14.0));
-      style.shared_string(style.at.font_family, SharedString::from_str("gg sans mono"));
-      style.hsla(style.at.text_color, argb_to_hsla(0xFFB5_BAC1));
-   });
-   gpui::push_any(&mut pill, &mut clock).then(|| gpui::push_div(overlay, pill))
+   Some(gpui::push_div(overlay, clock))
 }
 
 #[cfg(test)]

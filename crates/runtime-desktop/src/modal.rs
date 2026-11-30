@@ -924,6 +924,7 @@ pub fn force_redraw() {
    Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
 }
 
+#[cfg(target_os = "linux")]
 pub fn workspace_overlay_ready() -> bool {
    ORIG_OVERLAY_RENDER.get().is_some()
 }
@@ -944,13 +945,18 @@ pub fn install(image: &Image<'static>) {
       log::warn!("desktop modal: Div::child(AnyElement) unavailable, skipping");
       return;
    }
-   let overlay = match desktop::workspace_overlay(image, div_into_any) {
+   let overlay = match desktop::modal(image, div_into_any, &gpui_layout.div) {
       Ok(overlay) => overlay,
       Err(err) => {
          log::warn!("desktop overlay: {err}");
          return;
       },
    };
+   if let Err(err) = &overlay.modal {
+      log::warn!("desktop modal: {err}, native modals disabled");
+      #[cfg(windows)]
+      return;
+   }
    let pro = desktop::Prologues::of(phoenix_hook::x86::Abi::of(image)).frame;
    // SAFETY: installed before Discord's threads run, with the decoded
    // Workspace::render_overlays ABI and the checked element vector pusher.
@@ -977,12 +983,8 @@ pub fn install(image: &Image<'static>) {
    WINDOW_VAL_OFFSET.store(overlay.window_validation_offset, Ordering::Release);
    log::info!("desktop overlay: hooked Workspace::render_overlays");
 
-   let found = match desktop::modal(image, &overlay, &gpui_layout.div) {
-      Ok(m) => m,
-      Err(err) => {
-         log::warn!("desktop modal: {err}, native modals disabled");
-         return;
-      },
+   let Ok(found) = overlay.modal else {
+      return;
    };
    // SAFETY: resolved and shape-checked against `Discord.exe` by `sigs`.
    let _ = DISMISS_SYM.set(unsafe {
@@ -1271,9 +1273,10 @@ unsafe extern "C" fn overlay_render_detour(
    };
    // SAFETY: always render Discord's own overlay stack first.
    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
+   #[cfg(target_os = "linux")]
    if let Some(push) = OVERLAY_PUSH_ANY.get().copied().filter(|_| !sret.is_null()) {
       let _ = std::panic::catch_unwind(|| {
-         if let Some(timer) = crate::call_timer::render() {
+         if let Some(timer) = crate::call_timer::render_overlay() {
             // SAFETY: the original renderer initialized `sret`.
             unsafe { push_overlay(sret, push, timer) };
          }

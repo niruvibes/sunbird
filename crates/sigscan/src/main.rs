@@ -270,45 +270,38 @@ fn check(image: &Image<'_>, machine: Machine, macho: bool) -> misstep::Result<()
                )
             }),
          );
-         let overlay = gpui
-            .as_ref()
-            .map_err(|_| "needs the builders".to_owned())
-            .and_then(|gpui| desktop::workspace_overlay(image, gpui.div_into_any));
-         report(
-            "workspace overlay",
-            overlay.as_ref().map_err(Clone::clone).map(|overlay| {
-               format!(
-                  "{} (push {}, val +{:#x})",
-                  at(overlay.render),
-                  at(overlay.vec_push_any),
-                  overlay.window_validation_offset,
-               )
-            }),
-         );
+         if phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::Win64 {
+            report(
+               "voice status title",
+               desktop::voice_status(image).map(|status| at(status.label)),
+            );
+         }
          report(
             "native modal",
-            overlay
+            gpui
                .as_ref()
-               .map_err(|_| "needs the workspace overlay".to_owned())
-               .and_then(|overlay| {
+               .map_err(|_| "needs the builders".to_owned())
+               .and_then(|gpui| {
                   let layouts = layouts
                      .as_ref()
                      .map_err(|_| "needs the layouts".to_owned())?;
-                  desktop::modal(image, overlay, &layouts.div)
-               })
-               .map(|m| {
-                  format!(
-                     "new={}, into_any={}, div_id={}, mouse_down=+{:#x}, listener_push={}, \
-                      is_hovered={}, propagate=+{:#x} {:x?}",
+                  let overlay = desktop::modal(image, gpui.div_into_any, &layouts.div)?;
+                  let m = overlay.modal?;
+                  Ok(format!(
+                     "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
+                      mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
+                     at(overlay.render),
+                     at(overlay.vec_push_any),
                      at(m.modal_new),
                      at(m.modal_into_any),
                      at(m.div_id),
+                     overlay.window_validation_offset,
                      m.dismiss.mouse_down_listeners,
                      at(m.dismiss.listener_push),
                      at(m.dismiss.hitbox_is_hovered),
                      m.dismiss.propagate_event,
                      m.layout,
-                  )
+                  ))
                }),
          );
          report(

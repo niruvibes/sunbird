@@ -108,6 +108,7 @@ pub fn prepare() -> Result<(), Error> {
    open_access_gate(&image);
    staff::prepare(&image);
    settings::install(&image);
+   call_timer::install(&image);
    modal::install(&image);
    accessories::install(&image);
    context_menu::install(&image);
@@ -211,7 +212,8 @@ impl Platform for Desktop {
       api: &Object<'js>,
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
-      js::ui::desktop_patch_api(ctx, plugin, api, messages)
+      js::ui::desktop_patch_api(ctx, plugin, api, messages)?;
+      call_timer::bind(ctx, &api.get("ui")?, plugin)
    }
 
    fn console<'js>(&self, ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
@@ -219,6 +221,7 @@ impl Platform for Desktop {
    }
 
    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
+      call_timer::clear_format(plugin);
       js::unload(ctx, plugin);
    }
 
