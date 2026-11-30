@@ -1,5 +1,6 @@
 // @description Shows how long you've been in a voice channel or call
 // @version 1.1.0
+// @author niruvibes
 
 const setCallTimer = phoenix.ui.setCallTimer;
 
